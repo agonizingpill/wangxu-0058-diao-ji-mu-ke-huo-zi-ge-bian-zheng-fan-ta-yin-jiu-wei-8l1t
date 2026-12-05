@@ -26,3 +26,16 @@ curl -fsS http://localhost:18637/health
 7. 10:20 主管确认正面证据足够后锁定方向，观察员可追溯两次拓印与双签。
 
 模型以 2–4 字符 n-gram TF-IDF 加有符号墨面不平衡拟合逻辑回归。每类至少八例，保存类别概率、词项数和训练摘要。初拓倒置及复拓正置各需概率达到 0.70。方向 `forward`、`mirrored` 在 `trace_samples.py` 和诊断迁移定义。框锁状态、双角色启封、调整和确认由各自事实表推导。
+
+## 三席验纸配单（每班三张 · 领纸每次一张）
+
+每个验纸班固定三席，领纸接口每次只发一张；已领的拓纸算在三席之内，空席只从“从未领、从未验”的拓纸里尽量配满，每牌至多一张。选择规则集中在纯策略引擎 `backend/domain/shift_selection.py`，状态机与接口在 `backend/domain/shift_verification.py`、`backend/domain/shift_routes.py`，表结构见 `backend/migrations/060_shift_verification.sql`。
+
+1. `POST /shifts` 开班（`seat_capacity=3`）；`GET /shifts/{code}/orders` 用当前教样重训同一套 2–4 字符 n-gram TF-IDF + 有符号墨面逻辑回归（`ngram_model.fit_direction_model`，超参与 `infer` 完全一致），枚举全部满足三席、每牌一张的可行整单，并计算两项目标：`risk = Σ|P(forward)−P(mirrored)|`（整单正反概率差绝对值之和，越小越好）与 `novelty = 整单各纸 2–4 字符格痕片段并集中教样词表未见的片段种数`（越多越好）。
+2. 选择顺序严格按题面：先用“另一单两项都不差且赢一项”做 Pareto 剪枝（`resolve_policy`）；再在存活单中保留两项都严格好过全部候选各自最差值（最大 risk、最小 novelty）的短名单；最后按 risk 升序、novelty 降序、单号稳定排序选出唯一整单；短名单为空时回退到 Pareto 存活集。
+3. `POST /shifts/{code}/paper-issues` 即领纸接口：请求体给 `issue_ref`，可带 `rubbing_code` 指定某张拓纸（校验未领未验、同班同牌唯一、席未满、单号不重复）；不带 `rubbing_code` 时按当前教样下选定的整单逐张自动配发，一次调用恰好落一张。同一 `issue_ref` 重放直接回读已保存记录。
+4. 两人同时提交共用三席：发纸事务先对班次行 `SELECT … FOR UPDATE` 串行化，再取号占席；`paper_issues` 上 `(shift_code,seat_no)`、`(shift_code,rubbing_code)`、`(shift_code,plate_marker)` 三个唯一约束作为并发兜底。实测 6 个并发请求恰好 3 个 201 占满 1/2/3 席，其余 409。
+5. 晚到的验纸记录走 `POST /shifts/{code}/verifications`（`verification_ref`、`issue_ref`、实物方向 `orientation`，可选 `example_code`）：按实物方向把该纸的格痕与墨面补进 `reading_exemplars` 教样（同号冲突幂等），已领拓纸照验并置 `verified`，随后用新教样重算空席计划（`shift_plans.training_digest` 变化即触发）；重复验纸凭证回读同一结果。
+6. 追溯与重算：`GET /shifts/{code}` 返回班次、三席领纸、验纸记录与最新计划（含全部候选单的 risk/novelty/支配关系/短名单/选中标记）；`GET /paper-issues/{issue_ref}` 查单张领纸；`POST /shifts/{code}/plan` 强制按当前教样重算。权限沿用三角色：operator/admin 可开班、发纸、录验，viewer 只读。
+
+离线测试 `cd backend && pytest`（19 项：`tests/test_shift_selection.py` 覆盖片段提取、枚举约束、Pareto/最差值策略与真实模型打分；`tests/test_shift_flow.py` 用 `tests/fake_shift_db.py` 内存库跑完整状态机与晚到重挑）。真实 PostgreSQL 演练：设置 `DATABASE_URL/REDIS_URL/PROJECT_ID/JWT_SECRET` 后 `python -m scripts.demo_shift`，会建八牌候选池、打印选择轨迹、演示两张配发→晚到记录补教样→末席重挑，以及 6 线程并发共用三席。
